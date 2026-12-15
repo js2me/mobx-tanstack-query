@@ -8,6 +8,8 @@ Class wrapper for [@tanstack-query/core infinite queries](https://tanstack.com/q
 
 [Reference to source code](/src/infinite-query.ts)  
 
+Like `Query`, `InfiniteQuery` exposes [`promise`](/api/Query#promise-promise-tdata) without a feature flag. By default it resolves with `{ pages, pageParams }`. If you supply `select`, it resolves with the selected value.
+
 ## Usage  
 
 Create an instance of `InfiniteQuery` with [`queryKey`](https://tanstack.com/query/latest/docs/framework/react/guides/query-keys) and [`queryFn`](https://tanstack.com/query/latest/docs/framework/react/guides/query-functions) parameters

@@ -2,6 +2,7 @@ import {
   type CancelOptions,
   type FetchStatus,
   hashKey,
+  type QueryStatus,
   type RefetchOptions,
   type ResetOptions,
   type SetDataOptions,
@@ -19,9 +20,12 @@ import { enableHolder } from './constants.js';
 import type { QueryFeatures } from './query.types.js';
 import type { AnyQueryClient, QueryClientHooks } from './query-client.types.js';
 import { Destroyable } from './utils/destroyable.js';
+import { QueryPromise } from './utils/query-promise.js';
 
 type BaseObservedQuery = {
   state: {
+    status: QueryStatus;
+    data: unknown;
     dataUpdateCount: number;
     errorUpdateCount: number;
     error: any;
@@ -59,7 +63,7 @@ type BaseResult<TData, TError> = {
   isSuccess: boolean;
   fetchStatus: FetchStatus;
   isFetching: boolean;
-  promise: Promise<TData>;
+  isError: boolean;
 };
 
 export abstract class BaseQuery<
@@ -80,7 +84,8 @@ export abstract class BaseQuery<
   TStartParams extends TUpdateOptions,
 > extends Destroyable {
   protected queryClient!: AnyQueryClient;
-  protected _result!: TResult;
+  protected _result!: TResult & { promise: Promise<TData> };
+  private queryPromise?: QueryPromise<TData>;
 
   options!: TOptions;
   queryObserver!: TObserver;
@@ -138,8 +143,12 @@ export abstract class BaseQuery<
    * reference and only adds a deep compare (#7). Every other `resultObservable` keeps the reference.
    */
   protected get defaultStructuralSharing() {
+    return !this.isDeepResult;
+  }
+
+  private get isDeepResult() {
     const { resultObservable } = this.features;
-    return resultObservable !== 'deep' && resultObservable !== true;
+    return resultObservable === 'deep' || resultObservable === true;
   }
 
   protected initializeBaseState(
@@ -148,7 +157,6 @@ export abstract class BaseQuery<
     hooks?: QueryClientHooks,
   ) {
     this.queryClient = queryClient;
-    this._result = undefined as unknown as TResult;
     this.isResultRequsted = false;
     this.features = features;
     this.hooks = hooks;
@@ -341,11 +349,16 @@ export abstract class BaseQuery<
 
     this.processOptions(nextOptions);
 
+    if (nextOptions.queryHash !== this.options.queryHash) {
+      this.queryPromise?.cancel();
+      this.queryPromise = undefined;
+    }
     this.options = nextOptions;
 
     this.queryObserver.setOptions(this.options);
 
-    if (this.features.lazy) {
+    // Switching between two pending keys may not trigger an observer notification.
+    if (this.features.lazy || !this.queryPromise) {
       this.updateResult(this.queryObserver.getCurrentResult());
     }
   }
@@ -391,7 +404,7 @@ export abstract class BaseQuery<
    *
    * [**Documentation**](https://js2me.github.io/mobx-tanstack-query/api/Query.html#result-queryobserverresult)
    */
-  public get result(): TResult {
+  public get result(): TResult & { promise: Promise<TData> } {
     if (this.features.enableOnDemand && !this.isResultRequsted) {
       runInAction(() => {
         this.isResultRequsted = true;
@@ -402,21 +415,65 @@ export abstract class BaseQuery<
       this.update({} as TUpdateOptions);
     }
     if (this.abortController.signal.aborted && this._result) {
-      return this.queryObserver.getOptimisticResult(this.options);
+      const snapshot = this.withPromise(
+        this.queryObserver.getOptimisticResult(this.options),
+      );
+      this.queryPromise?.cancel();
+      return snapshot;
     }
-    return this._result || this.queryObserver.getCurrentResult();
+    return (
+      this._result || this.withPromise(this.queryObserver.getCurrentResult())
+    );
+  }
+
+  /**
+   * A stable promise for the selected data. Can be used with React.use for Suspense.
+   *
+   * [**Documentation**](https://js2me.github.io/mobx-tanstack-query/api/Query.html#promise-promise-tdata)
+   */
+  get promise(): Promise<TData> {
+    return this.result.promise;
+  }
+
+  private withPromise(result: TResult, observed = false) {
+    // Keep the observer's own result intact and each snapshot bound to its promise.
+    let current = this.queryPromise ?? new QueryPromise<TData>();
+    const snapshot = {
+      ...result,
+      get promise() {
+        return current.promise;
+      },
+    };
+    if (observed && this.features.transformError && result.error) {
+      snapshot.error = this.features.transformError(result.error);
+    }
+    // Convert before settling so the promise exposes the same object as query.data.
+    const view =
+      observed && this.isDeepResult
+        ? annotation.observable(snapshot)
+        : snapshot;
+
+    // Only a fetch error can leave usable cached data behind. A selector can
+    // throw a different error while reading that same cache entry.
+    const state = result.isError
+      ? this.queryObserver.getCurrentQuery().state
+      : undefined;
+    const failedRefetch =
+      state?.status === 'error' &&
+      state.data !== undefined &&
+      Object.is(state.error, result.error);
+    current = current.update(view, failedRefetch);
+    this.queryPromise = current;
+    return view;
   }
 
   protected updateResult(result: TResult) {
-    this._result = result;
+    this._result = this.withPromise(result, true);
+    const { error } = this._result;
     const currentQuery = this.queryObserver.getCurrentQuery();
     const queryState = currentQuery.state;
 
-    if (this.features.transformError && this._result.error) {
-      this._result.error = this.features.transformError(this._result.error);
-    }
-
-    if (result.isSuccess && !result.error && result.fetchStatus === 'idle') {
+    if (result.isSuccess && !error && result.fetchStatus === 'idle') {
       if (this.suppressNextDoneNotification) {
         this.suppressNextDoneNotification = false;
         return;
@@ -436,7 +493,7 @@ export abstract class BaseQuery<
           this.isNotifyingDone = false;
         }
       }
-    } else if (result.error) {
+    } else if (error) {
       const lastErrorCount = this.errorNotifiedCounts.get(currentQuery);
       if (
         !this.isNotifyingError &&
@@ -446,7 +503,7 @@ export abstract class BaseQuery<
         this.isNotifyingError = true;
         try {
           this.errorListeners.forEach((fn) => {
-            fn(result.error!, void 0);
+            fn(error, void 0);
           });
         } finally {
           this.isNotifyingError = false;
@@ -567,6 +624,7 @@ export abstract class BaseQuery<
   }
 
   protected cleanup() {
+    this.queryPromise?.cancel();
     this._observerSubscription?.();
 
     this.doneListeners = [];
