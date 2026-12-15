@@ -3,6 +3,7 @@
 /** biome-ignore-all lint/nursery/noFloatingPromises: tests intentionally leave promises unawaited */
 import { types } from 'node:util';
 import {
+  CancelledError,
   type DefaultError,
   hashKey,
   QueryClient,
@@ -186,101 +187,157 @@ const createMockFetch = () => {
 };
 
 describe('Query promise', () => {
-  it('should expose promise property on Query', async () => {
+  it('resolves the pending promise with selected data without another fetch', async () => {
     const query = new QueryMock({
-      queryKey: ['promise-test'],
-      queryFn: () => 'hello',
+      queryKey: ['promise-select'],
+      queryFn: () => ({ name: 'Alice' }),
+      select: (user) => user.name,
+      enableOnDemand: true,
     });
 
-    await when(() => !query._rawResult.isLoading);
-
-    expect(query.promise).toBeDefined();
-    expect(typeof query.promise.then).toBe('function');
-    expect(query.result.promise).toBe(query.promise);
+    const pending = query.promise;
+    expectTypeOf(pending).toEqualTypeOf<Promise<string>>();
+    expect(query.result.promise).toBe(pending);
+    await expect(pending).resolves.toBe('Alice');
+    expect(query.promise).toBe(pending);
+    expect(query.spies.queryFn).toHaveBeenCalledTimes(1);
 
     query.destroy();
   });
 
-  it('promise should resolve with data when experimental_prefetchInRender is enabled', async () => {
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: {
-          experimental_prefetchInRender: true,
-        },
-      },
+  it('resolves when select returns undefined', async () => {
+    const query = new QueryMock({
+      queryKey: ['promise-undefined'],
+      queryFn: () => ({ names: [] as string[] }),
+      select: (user) => user.names.at(0),
     });
 
-    const query = new QueryMock(
-      {
-        queryKey: ['promise-resolve-test'],
-        queryFn: () => 'hello',
-      },
-      queryClient,
-    );
-
-    await when(() => !query._rawResult.isLoading);
-
-    const data = await query.promise;
-    expect(data).toBe('hello');
+    await expect(query.promise).resolves.toBeUndefined();
+    expect(query.isSuccess).toBe(true);
 
     query.destroy();
   });
 
-  it('promise should be reactive and update with result', async () => {
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: {
-          experimental_prefetchInRender: true,
-        },
-      },
+  it('makes prefetched data available to React.use synchronously', async () => {
+    const queryClient = new QueryClient();
+    const options = {
+      queryKey: ['promise-prefetch'],
+      queryFn: vi.fn(async () => 'cached'),
+      staleTime: Infinity,
+    };
+    await queryClient.prefetchQuery(options);
+
+    const query = new Query({ queryClient, ...options });
+    expect(query.promise).toMatchObject({
+      status: 'fulfilled',
+      value: 'cached',
     });
+    await expect(query.promise).resolves.toBe('cached');
+    expect(options.queryFn).toHaveBeenCalledTimes(1);
 
-    let counter = 0;
-    const query = new QueryMock(
-      {
-        queryKey: ['promise-reactive-test'],
-        queryFn: () => ++counter,
-      },
-      queryClient,
-    );
+    query.destroy();
+  });
 
-    await when(() => !query._rawResult.isLoading);
+  it('keeps the same promise until the data changes', async () => {
+    const query = new QueryMock({
+      queryKey: ['promise-reactive'],
+      queryFn: () => ({ id: 1 }),
+    });
+    const first = query.result;
+    const onChange = vi.fn();
+    const dispose = reaction(() => query.promise, onChange);
 
-    const firstPromise = query.promise;
-    expect(firstPromise).toBeDefined();
-
+    await first.promise;
     await query.refetch();
+    expect(query.promise).toBe(first.promise);
+    expect(onChange).not.toHaveBeenCalled();
 
-    expect(query.promise).toBeDefined();
+    query.setData({ id: 2 });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(query.promise).not.toBe(first.promise);
+    await expect(query.promise).resolves.toEqual({ id: 2 });
+    await expect(first.promise).resolves.toEqual({ id: 1 });
+
+    dispose();
+    query.destroy();
+  });
+
+  it('rejects on initial error and recovers on refetch', async () => {
+    const error = new Error('test error');
+    let failing = true;
+    const query = new QueryMock({
+      queryKey: ['promise-reject'],
+      retry: false,
+      queryFn: () => {
+        if (failing) throw error;
+        return 'recovered';
+      },
+    });
+
+    const pending = query.promise;
+    await expect(pending).rejects.toBe(error);
+    expect(query.promise).toBe(pending);
+    expect(query.promise).toMatchObject({ status: 'rejected', reason: error });
+
+    failing = false;
+    await query.refetch();
+    const recovered = query.promise;
+    await expect(recovered).resolves.toBe('recovered');
+
+    failing = true;
+    await query.refetch();
+    expect(query.isRefetchError).toBe(true);
+    expect(query.promise).toBe(recovered);
 
     query.destroy();
   });
 
-  it('promise should reject on error when experimental_prefetchInRender is enabled', async () => {
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: {
-          experimental_prefetchInRender: true,
-          retry: false,
-        },
+  it('rejects with the transformed error even when read after the failure', async () => {
+    const original = new Error('original');
+    const transformed = new Error('transformed');
+    const query = new QueryMock({
+      queryKey: ['promise-transform-error'],
+      queryFn: () => {
+        throw original;
       },
+      transformError: () => transformed,
+      retry: false,
     });
 
-    const query = new QueryMock(
-      {
-        queryKey: ['promise-reject-test'],
-        queryFn: () => {
-          throw new Error('test error');
-        },
-      },
-      queryClient,
-    );
-
-    await when(() => query._rawResult.isError);
-
-    await expect(query.promise).rejects.toThrow('test error');
+    await when(() => query.isError);
+    await expect(query.promise).rejects.toBe(transformed);
+    expect(query.error).toBe(transformed);
+    expect(query.queryObserver.getCurrentResult().error).toBe(original);
 
     query.destroy();
+  });
+
+  it('cancels the pending promise when the key changes', async () => {
+    const query = new QueryMock({
+      queryKey: ['first'],
+      queryFn: ({ queryKey }) => queryKey[0],
+    });
+
+    const first = query.promise;
+    query.update({ queryKey: ['second'] });
+    await expect(first).rejects.toBeInstanceOf(CancelledError);
+    await expect(query.promise).resolves.toBe('second');
+
+    query.destroy();
+  });
+
+  it('cancels the pending promise on destroy', async () => {
+    const query = new QueryMock({
+      queryKey: ['promise-destroy'],
+      enabled: false,
+      queryFn: () => 'unused',
+    });
+
+    const pending = query.promise;
+    query.destroy();
+    await expect(pending).rejects.toBeInstanceOf(CancelledError);
+    expect(query.promise).toBe(pending);
+    expect(query.spies.queryFn).not.toHaveBeenCalled();
   });
 });
 

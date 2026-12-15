@@ -118,46 +118,44 @@ class InfiniteQueryMock<
 }
 
 describe('InfiniteQuery promise', () => {
-  it('should expose promise property on InfiniteQuery', async () => {
+  it('resolves with the pages and updates when another page is fetched', async () => {
     const query = new InfiniteQueryMock({
-      queryKey: ['promise-test'],
+      queryKey: ['promise-pages'],
       initialPageParam: 0,
-      getNextPageParam: () => undefined,
-      queryFn: () => 'hello',
+      queryFn: ({ pageParam }) => pageParam,
+      getNextPageParam: (_page, _pages, pageParam) => pageParam + 1,
     });
 
-    await when(() => !query._rawResult.isLoading);
+    const first = query.promise;
+    expectTypeOf(first).toEqualTypeOf<Promise<InfiniteData<number, number>>>();
+    expect(query.result.promise).toBe(first);
+    await expect(first).resolves.toEqual({ pages: [0], pageParams: [0] });
+    expect(query.promise).toBe(first);
 
-    expect(query.promise).toBeDefined();
-    expect(typeof query.promise.then).toBe('function');
-    expect(query.result.promise).toBe(query.promise);
+    await query.fetchNextPage();
+    expect(query.promise).not.toBe(first);
+    await expect(query.promise).resolves.toEqual({
+      pages: [0, 1],
+      pageParams: [0, 1],
+    });
 
     query.destroy();
   });
 
-  it('promise should resolve with data when experimental_prefetchInRender is enabled', async () => {
-    const queryClient = new QueryClient({
-      defaultOptions: {
-        queries: {
-          experimental_prefetchInRender: true,
-        },
+  it('rejects when the first page fails', async () => {
+    const error = new Error('page failed');
+    const query = new InfiniteQueryMock({
+      queryKey: ['promise-page-error'],
+      initialPageParam: 0,
+      getNextPageParam: () => undefined,
+      retry: false,
+      queryFn: () => {
+        throw error;
       },
     });
 
-    const query = new InfiniteQueryMock(
-      {
-        queryKey: ['promise-resolve-test'],
-        initialPageParam: 0,
-        getNextPageParam: () => undefined,
-        queryFn: () => ({ items: ['a', 'b'] }),
-      },
-      queryClient,
-    );
-
-    await when(() => !query._rawResult.isLoading);
-
-    const data = await query.promise;
-    expect(data).toEqual({ pages: [{ items: ['a', 'b'] }], pageParams: [0] });
+    await expect(query.result.promise).rejects.toBe(error);
+    expect(query.promise).toBe(query.result.promise);
 
     query.destroy();
   });

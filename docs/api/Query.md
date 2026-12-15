@@ -275,36 +275,27 @@ Explanation of difference between `fetchStatus` and `status`:
 
 ### `promise: Promise<TData>`
 
-A stable promise that will be resolved with the data of the query.
-Requires the `experimental_prefetchInRender` feature flag to be enabled.
-Can be used with `React.use(query.promise)` for Suspense integration.
+Both `Query` and `InfiniteQuery` expose the same promise through `query.promise` and `query.result.promise`. No feature flag is required. You can remove `experimental_prefetchInRender` from your options when upgrading to TanStack Query 5.102.0 or later.
 
-::: warning
-Without `experimental_prefetchInRender: true`, the promise will never resolve. Enable it either per-query or via `QueryClient` defaults.
-:::
+The promise resolves with the data the query exposes, including any `select` transformation. A failed initial fetch rejects the promise. Background refetches keep the same promise while the data stays the same, even if the refetch fails. Changing the query key or destroying the query rejects a pending promise with `CancelledError`.
 
-Example:
+The promise follows the query observer. With [`lazy`](#lazy-option-queryfeature), read it inside a MobX reaction or an `observer` component. If you customize `notifyOnChangeProps`, include `data`, `error` and `status` so the observer reports both success and failure.
 
-```ts
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      experimental_prefetchInRender: true,
-    },
-  },
-});
-
-const query = new Query({
-  queryClient,
-  queryKey: ["pets"],
-  queryFn: async () => api.fetchPets(),
-});
-```
-
-Usage with React Suspense:
+React 19 can read prefetched data immediately with `React.use`. Keep the query instance outside the component that suspends so React can reuse it when rendering again.
 
 ```tsx
-function PetList({ query }) {
+const queryClient = new QueryClient();
+const options = {
+  queryKey: ["pets"],
+  queryFn: () => api.fetchPets(),
+  staleTime: 60_000,
+};
+
+// Optional. Without prefetching, Suspense shows the fallback during the first fetch.
+await queryClient.prefetchQuery(options);
+const query = new Query({ queryClient, ...options });
+
+function PetList() {
   const data = React.use(query.promise);
 
   return (
@@ -318,7 +309,7 @@ function PetList({ query }) {
 
 // In your component tree:
 <React.Suspense fallback={<div>Loading...</div>}>
-  <PetList query={query} />
+  <PetList />
 </React.Suspense>
 ```
 
@@ -350,7 +341,7 @@ This field is needed for `enableOnDemand` option
 
 ### `result: QueryObserverResult` <Badge type="info" text="observable.ref" />
 
-Query original result (The same as returns the [`useQuery` hook](https://tanstack.com/query/latest/docs/framework/react/reference/useQuery))
+The [TanStack Query observer result](https://tanstack.com/query/latest/docs/framework/react/reference/useQuery) with the additional [`promise`](#promise-promise-tdata) property provided by this library.
 
 ::: info `observable.ref` is configurable
 The badge reflects the **default**: the internal `_result` field is decorated as `observable.ref`. You can change the MobX flavour (`deep`, `shallow`, `struct`, `true`, or `false`) with the [`resultObservable`](#resultobservable-queryfeature) query feature.

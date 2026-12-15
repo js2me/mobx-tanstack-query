@@ -138,7 +138,7 @@ describe('BaseQuery types via Query', () => {
         queryFn: () => ({ id: 1, email: 'a@b.com' }),
       });
       expectTypeOf(query.result).toEqualTypeOf<
-        QueryObserverResult<User, Error>
+        QueryObserverResult<User, Error> & { promise: Promise<User> }
       >();
     });
   });
@@ -596,7 +596,9 @@ describe('BaseQuery types via InfiniteQuery', () => {
         getNextPageParam: () => null,
       });
       expectTypeOf(query.result).toEqualTypeOf<
-        InfiniteQueryObserverResult<InfiniteData<User[], PageParam>, Error>
+        InfiniteQueryObserverResult<InfiniteData<User[], PageParam>, Error> & {
+          promise: Promise<InfiniteData<User[], PageParam>>;
+        }
       >();
     });
   });

@@ -19,6 +19,7 @@ import { enableHolder } from './constants.js';
 import type { QueryFeatures } from './query.types.js';
 import type { AnyQueryClient, QueryClientHooks } from './query-client.types.js';
 import { Destroyable } from './utils/destroyable.js';
+import { QueryPromise } from './utils/query-promise.js';
 
 type BaseObservedQuery = {
   state: {
@@ -59,7 +60,7 @@ type BaseResult<TData, TError> = {
   isSuccess: boolean;
   fetchStatus: FetchStatus;
   isFetching: boolean;
-  promise: Promise<TData>;
+  isError: boolean;
 };
 
 export abstract class BaseQuery<
@@ -80,7 +81,8 @@ export abstract class BaseQuery<
   TStartParams extends TUpdateOptions,
 > extends Destroyable {
   protected queryClient!: AnyQueryClient;
-  protected _result!: TResult;
+  protected _result!: TResult & { promise: Promise<TData> };
+  private queryPromise?: QueryPromise<TData>;
 
   options!: TOptions;
   queryObserver!: TObserver;
@@ -148,7 +150,6 @@ export abstract class BaseQuery<
     hooks?: QueryClientHooks,
   ) {
     this.queryClient = queryClient;
-    this._result = undefined as unknown as TResult;
     this.isResultRequsted = false;
     this.features = features;
     this.hooks = hooks;
@@ -341,11 +342,16 @@ export abstract class BaseQuery<
 
     this.processOptions(nextOptions);
 
+    if (nextOptions.queryHash !== this.options.queryHash) {
+      this.queryPromise?.cancel();
+      this.queryPromise = undefined;
+    }
     this.options = nextOptions;
 
     this.queryObserver.setOptions(this.options);
 
-    if (this.features.lazy) {
+    // Switching between two pending keys may not trigger an observer notification.
+    if (this.features.lazy || !this.queryPromise) {
       this.updateResult(this.queryObserver.getCurrentResult());
     }
   }
@@ -391,7 +397,7 @@ export abstract class BaseQuery<
    *
    * [**Documentation**](https://js2me.github.io/mobx-tanstack-query/api/Query.html#result-queryobserverresult)
    */
-  public get result(): TResult {
+  public get result(): TResult & { promise: Promise<TData> } {
     if (this.features.enableOnDemand && !this.isResultRequsted) {
       runInAction(() => {
         this.isResultRequsted = true;
@@ -402,19 +408,48 @@ export abstract class BaseQuery<
       this.update({} as TUpdateOptions);
     }
     if (this.abortController.signal.aborted && this._result) {
-      return this.queryObserver.getOptimisticResult(this.options);
+      const snapshot = this.withPromise(
+        this.queryObserver.getOptimisticResult(this.options),
+      );
+      this.queryPromise?.cancel();
+      return snapshot;
     }
-    return this._result || this.queryObserver.getCurrentResult();
+    return (
+      this._result || this.withPromise(this.queryObserver.getCurrentResult())
+    );
+  }
+
+  /**
+   * A stable promise for the selected data. Can be used with React.use for Suspense.
+   *
+   * [**Documentation**](https://js2me.github.io/mobx-tanstack-query/api/Query.html#promise-promise-tdata)
+   */
+  get promise(): Promise<TData> {
+    return this.result.promise;
+  }
+
+  private withPromise(result: TResult) {
+    const current = (this.queryPromise ?? new QueryPromise<TData>()).update(
+      result,
+    );
+    this.queryPromise = current;
+
+    // Keep the observer's own result intact and each snapshot bound to its promise.
+    return {
+      ...result,
+      get promise() {
+        return current.promise;
+      },
+    };
   }
 
   protected updateResult(result: TResult) {
-    this._result = result;
+    if (this.features.transformError && result.error) {
+      result = { ...result, error: this.features.transformError(result.error) };
+    }
+    this._result = this.withPromise(result);
     const currentQuery = this.queryObserver.getCurrentQuery();
     const queryState = currentQuery.state;
-
-    if (this.features.transformError && this._result.error) {
-      this._result.error = this.features.transformError(this._result.error);
-    }
 
     if (result.isSuccess && !result.error && result.fetchStatus === 'idle') {
       if (this.suppressNextDoneNotification) {
@@ -567,6 +602,7 @@ export abstract class BaseQuery<
   }
 
   protected cleanup() {
+    this.queryPromise?.cancel();
     this._observerSubscription?.();
 
     this.doneListeners = [];
