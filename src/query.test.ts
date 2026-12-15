@@ -17,6 +17,7 @@ import {
   action,
   autorun,
   computed,
+  getObserverTree,
   isObservable,
   makeAutoObservable,
   makeObservable,
@@ -6502,6 +6503,116 @@ describe('result properties as computeds', () => {
       dispose();
       query.destroy();
       queryClient.clear();
+    }
+  });
+
+  it.each([
+    'data',
+    'result.data',
+  ])('keeps lazy options out of the dependencies of %s', (field) => {
+    const queryClient = new QueryClient();
+    const queryKey = ['lazy-options-dependencies'];
+    queryClient.setQueryData(queryKey, ['one']);
+    const label = observable.box('first');
+    const query = new Query({
+      queryClient,
+      queryKey,
+      queryFn: () => ['two'],
+      lazy: true,
+      options: () => ({ enabled: false, meta: { label: label.get() } }),
+    });
+    const read = vi.fn(() =>
+      field === 'data' ? query.data : query.result.data,
+    );
+    const dispose = autorun(() => {
+      read();
+    });
+    try {
+      // Only the options reaction should observe the label.
+      expect(getObserverTree(label).observers).toHaveLength(1);
+      runInAction(() => label.set('second'));
+      expect(query.options.meta?.label).toBe('second');
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+      query.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it('keeps a lazy dependency subscribed while its first fetch is pending', async () => {
+    const queryClient = new QueryClient();
+    const signals: AbortSignal[] = [];
+    const user = new Query({
+      queryClient,
+      queryKey: ['lazy-user'],
+      queryFn: ({ signal }) => {
+        signals.push(signal);
+        return 1;
+      },
+      lazy: true,
+    });
+    const posts = new Query({
+      queryClient,
+      options: () => ({
+        queryKey: ['lazy-posts', user.data],
+        enabled: user.data != null,
+      }),
+      queryFn: () => ['post'],
+      lazy: true,
+    });
+    try {
+      await when(() => posts.isSuccess, { timeout: 1000 });
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(false);
+      expect(user.queryObserver.hasListeners()).toBe(false);
+    } finally {
+      posts.destroy();
+      user.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it.each([
+    'destroy',
+    'abort during startup',
+    'remount within lazyDelay',
+  ])('releases lazy option dependencies on %s', (scenario) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    const queryClient = new QueryClient();
+    const enabled = observable.box(false);
+    const query = new Query({
+      queryClient,
+      queryKey: ['lazy-dispose', scenario],
+      queryFn: () => 1,
+      lazy: true,
+      lazyDelay: scenario === 'remount within lazyDelay' ? 100 : undefined,
+      options: () => ({ enabled: enabled.get() }),
+      abortSignal: controller.signal,
+    });
+    const read = () => {
+      void query.data;
+    };
+    const dispose = autorun(() => {
+      read();
+      if (scenario === 'abort during startup') controller.abort();
+    });
+    try {
+      if (scenario === 'destroy') query.destroy();
+      if (scenario === 'remount within lazyDelay') {
+        dispose();
+        const unmount = autorun(read);
+        unmount();
+        vi.advanceTimersByTime(100);
+      }
+      expect(query.queryObserver.hasListeners()).toBe(false);
+      expect(getObserverTree(enabled).observers ?? []).toHaveLength(0);
+    } finally {
+      dispose();
+      query.destroy();
+      queryClient.clear();
+      vi.useRealTimers();
     }
   });
 

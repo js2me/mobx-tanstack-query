@@ -11,6 +11,7 @@ import {
   _isComputingDerivation,
   computed,
   type IComputedValue,
+  Reaction,
   reaction,
   runInAction,
   when,
@@ -26,6 +27,29 @@ import { enableHolder } from './constants.js';
 import type { QueryFeatures } from './query.types.js';
 import type { AnyQueryClient, QueryClientHooks } from './query-client.types.js';
 import { Destroyable } from './utils/destroyable.js';
+
+// A new MobX reaction is queued until the current batch finishes. Observe the
+// initial options synchronously so dependent lazy queries start before subscribe
+// and stay active until the options reaction takes over.
+function trackInitialOptions<T extends object>(read: () => T) {
+  let value: T | undefined;
+  let error: unknown;
+  const tracker = new Reaction(
+    'Query.initialOptions',
+    () => {},
+    (cause) => {
+      error = cause;
+    },
+  );
+  tracker.track(() => {
+    value = read();
+  });
+  if (!value) {
+    tracker.dispose();
+    throw error;
+  }
+  return { value, tracker };
+}
 
 type BaseObservedQuery = {
   state: {
@@ -169,6 +193,14 @@ export abstract class BaseQuery<
     this.cumulativeQueryKeyHashesSet = new Set();
   }
 
+  // Checking for disposal must not allocate a deferred lifecycle controller.
+  get #isAborted() {
+    return (
+      Object.hasOwn(this, 'abortController') &&
+      this.abortController.signal.aborted
+    );
+  }
+
   protected finalizeInitialization(params: {
     originalQueryProperties: readonly string[];
     getAllDynamicOptions?: () => Partial<TOptions>;
@@ -213,9 +245,7 @@ export abstract class BaseQuery<
             !resultAnnotation ||
             !_isComputingDerivation() ||
             evaluating ||
-            // Reading a result must not allocate a deferred lifecycle controller.
-            (Object.hasOwn(this, 'abortController') &&
-              this.abortController.signal.aborted)
+            this.#isAborted
           ) {
             return this.result[key];
           }
@@ -234,36 +264,51 @@ export abstract class BaseQuery<
 
     applyObservable(this, annotations);
 
+    const getOptions = params.getAllDynamicOptions;
+    const watchOptions = (read: () => Partial<TOptions>) =>
+      reaction(read, (options) => this.update(options as TUpdateOptions), {
+        delay: this.features.dynamicOptionsUpdateDelay,
+        signal: params.abortSignal,
+        fireImmediately: true,
+        equals: this.features.dynamicOptionsComparer,
+      });
+
     if (this.features.lazy) {
       const cleanup = lazyObserve({
         context: this,
         property: '_result',
         endDelay: this.features.lazyDelay,
         onStart: () => {
-          if (!this._observerSubscription) {
-            if (params.getAllDynamicOptions) {
-              this.update(params.getAllDynamicOptions() as TUpdateOptions);
+          if (this._observerSubscription || this.#isAborted) return;
+
+          let initial = getOptions && trackInitialOptions(getOptions);
+          let stopObserver: VoidFunction | undefined;
+          let stopOptions: VoidFunction | undefined;
+          const stop = () => {
+            initial?.tracker.dispose();
+            stopOptions?.();
+            stopObserver?.();
+          };
+          try {
+            if (initial) this.update(initial.value as TUpdateOptions);
+            if (this.#isAborted) return;
+            stopObserver = this.queryObserver.subscribe(this.updateResult);
+            if (this.#isAborted) return;
+            if (getOptions) {
+              stopOptions = watchOptions(() => {
+                initial?.tracker.dispose();
+                initial = undefined;
+                return getOptions();
+              });
             }
-            this._observerSubscription = this.queryObserver.subscribe(
-              this.updateResult,
-            );
-            if (params.getAllDynamicOptions) {
-              return reaction(
-                params.getAllDynamicOptions,
-                (options) => this.update(options as TUpdateOptions),
-                {
-                  delay: this.features.dynamicOptionsUpdateDelay,
-                  signal: params.abortSignal,
-                  fireImmediately: true,
-                  equals: this.features.dynamicOptionsComparer,
-                },
-              );
-            }
+            // Keep the observer and its options together across lazyDelay remounts.
+            this._observerSubscription = stop;
+          } finally {
+            if (!this._observerSubscription) stop();
           }
         },
-        onEnd: (disposeFn, cleanup) => {
+        onEnd: (_, cleanup) => {
           if (this._observerSubscription) {
-            disposeFn?.();
             this._observerSubscription();
             this._observerSubscription = undefined;
             params.abortSignal?.removeEventListener('abort', cleanup);
@@ -273,18 +318,7 @@ export abstract class BaseQuery<
 
       params.abortSignal?.addEventListener('abort', cleanup);
     } else {
-      if (params.getAllDynamicOptions) {
-        reaction(
-          params.getAllDynamicOptions,
-          (options) => this.update(options as TUpdateOptions),
-          {
-            delay: this.features.dynamicOptionsUpdateDelay,
-            signal: params.abortSignal,
-            fireImmediately: true,
-            equals: this.features.dynamicOptionsComparer,
-          },
-        );
-      }
+      if (getOptions) watchOptions(getOptions);
       this._observerSubscription = this.queryObserver.subscribe(
         this.updateResult,
       );
