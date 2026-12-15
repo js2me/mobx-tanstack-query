@@ -15,7 +15,9 @@ import {
 import { LinkedAbortController } from 'linked-abort-controller';
 import {
   action,
+  autorun,
   computed,
+  getObserverTree,
   isObservable,
   makeAutoObservable,
   makeObservable,
@@ -38,6 +40,7 @@ import {
 import { sleep } from 'yummies/async';
 import * as annotation from 'yummies/mobx';
 import type { Maybe } from 'yummies/types';
+import { InfiniteQuery } from './inifinite-query.js';
 import { createQuery } from './preset/index.js';
 import { Query } from './query.js';
 import type {
@@ -6364,5 +6367,481 @@ describe('Query', () => {
     await vi.advanceTimersByTimeAsync(10_000);
 
     expect(q.data).toBe('hello!');
+  });
+});
+
+describe('result properties as computeds', () => {
+  it.each([
+    false,
+    true,
+  ])('reruns a derivation over "data" only when "data" changes (lazy: %s)', async (lazy) => {
+    let version = 1;
+    const query = new QueryMock({
+      queryKey: ['computed-data', lazy],
+      queryFn: () => ({ ids: ['o1', 'o2'], version }),
+      structuralSharing: true,
+      lazy,
+    });
+    let runs = 0;
+    const ids = computed(() => {
+      runs++;
+      return query.data?.ids.map((id) => id.toUpperCase());
+    });
+    const dispose = reaction(
+      () => ids.get(),
+      () => {},
+    );
+    try {
+      await when(() => query.isSuccess);
+      const runsBefore = runs;
+
+      await query.refetch();
+      expect(runs).toBe(runsBefore);
+
+      version = 2;
+      await query.refetch();
+      expect(runs).toBe(runsBefore + 1);
+      expect(query.data?.version).toBe(2);
+    } finally {
+      dispose();
+      query.destroy();
+    }
+  });
+
+  it('reruns a derivation over "isSuccess" only when "isSuccess" changes', async () => {
+    const query = new QueryMock({
+      queryKey: ['computed-is-success'],
+      queryFn: () => 1,
+    });
+    let runs = 0;
+    const dispose = reaction(
+      () => {
+        runs++;
+        return query.isSuccess;
+      },
+      () => {},
+    );
+    try {
+      await when(() => query.isSuccess);
+      const runsBefore = runs;
+
+      await query.refetch();
+
+      expect(runs).toBe(runsBefore);
+    } finally {
+      dispose();
+      query.destroy();
+    }
+  });
+
+  it('does not create a lifecycle controller when observing result fields', () => {
+    const queryClient = new QueryClient();
+    const query = new Query({
+      queryClient,
+      queryKey: ['computed-controller'],
+      enabled: false,
+    });
+    const link = vi.spyOn(LinkedAbortController.prototype, 'link');
+    const dispose = autorun(() => {
+      void query.data;
+      void query.isFetching;
+    });
+    try {
+      expect(link).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+      link.mockRestore();
+      query.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it('reads the cache in a derivation after destroy', async () => {
+    const queryClient = new QueryClient();
+    const query = new QueryMock(
+      { queryKey: ['computed-after-destroy'], queryFn: () => 1 },
+      queryClient,
+    );
+    const tick = observable.box(0);
+    const seen: unknown[] = [];
+    const dispose = reaction(
+      () => [tick.get(), query.data],
+      ([, data]) => seen.push(data),
+    );
+    try {
+      await when(() => query.isSuccess);
+      query.destroy();
+      queryClient.setQueryData(['computed-after-destroy'], 2);
+      runInAction(() => tick.set(1));
+
+      expect(seen.at(-1)).toBe(2);
+    } finally {
+      dispose();
+      queryClient.clear();
+    }
+  });
+
+  it('does not start a lazy query when its data is read untracked', async () => {
+    const queryClient = new QueryClient();
+    const query = new QueryMock(
+      {
+        queryKey: ['computed-lazy-untracked'],
+        queryFn: () => 1,
+        lazy: true,
+      },
+      queryClient,
+    );
+    const dispose = autorun(() => {
+      untracked(() => query.data);
+    });
+    try {
+      expect(query.spies.queryFn).not.toHaveBeenCalled();
+
+      await when(() => query.isSuccess, { timeout: 1000 });
+      expect(query.spies.queryFn).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+      query.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it.each([
+    'data',
+    'result.data',
+  ])('keeps lazy options out of the dependencies of %s', (field) => {
+    const queryClient = new QueryClient();
+    const queryKey = ['lazy-options-dependencies'];
+    queryClient.setQueryData(queryKey, ['one']);
+    const label = observable.box('first');
+    const query = new Query({
+      queryClient,
+      queryKey,
+      queryFn: () => ['two'],
+      lazy: true,
+      options: () => ({ enabled: false, meta: { label: label.get() } }),
+    });
+    const read = vi.fn(() =>
+      field === 'data' ? query.data : query.result.data,
+    );
+    const dispose = autorun(() => {
+      read();
+    });
+    try {
+      // Only the options reaction should observe the label.
+      expect(getObserverTree(label).observers).toHaveLength(1);
+      runInAction(() => label.set('second'));
+      expect(query.options.meta?.label).toBe('second');
+      expect(read).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+      query.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it('keeps a lazy dependency subscribed while its first fetch is pending', async () => {
+    const queryClient = new QueryClient();
+    const signals: AbortSignal[] = [];
+    const user = new Query({
+      queryClient,
+      queryKey: ['lazy-user'],
+      queryFn: ({ signal }) => {
+        signals.push(signal);
+        return 1;
+      },
+      lazy: true,
+    });
+    const posts = new Query({
+      queryClient,
+      options: () => ({
+        queryKey: ['lazy-posts', user.data],
+        enabled: user.data != null,
+      }),
+      queryFn: () => ['post'],
+      lazy: true,
+    });
+    try {
+      await when(() => posts.isSuccess, { timeout: 1000 });
+      expect(signals).toHaveLength(1);
+      expect(signals[0]?.aborted).toBe(false);
+      expect(user.queryObserver.hasListeners()).toBe(false);
+    } finally {
+      posts.destroy();
+      user.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it.each([
+    'destroy',
+    'destroy in options reaction',
+    'abort in options reaction',
+    'abort during startup',
+    'already aborted signal',
+    'remount within lazyDelay',
+  ])('releases lazy option dependencies on %s', (scenario) => {
+    vi.useFakeTimers();
+    const controller = new AbortController();
+    if (scenario === 'already aborted signal') controller.abort();
+    const queryClient = new QueryClient();
+    const enabled = observable.box(false);
+    const query = new Query({
+      queryClient,
+      queryKey: ['lazy-dispose', scenario],
+      queryFn: () => 1,
+      lazy: true,
+      lazyDelay: scenario === 'remount within lazyDelay' ? 100 : undefined,
+      options: (q) => {
+        const value = enabled.get();
+        if (q.queryObserver?.hasListeners()) {
+          if (scenario === 'destroy in options reaction') q.destroy();
+          if (scenario === 'abort in options reaction') controller.abort();
+        }
+        return { enabled: value };
+      },
+      abortSignal: controller.signal,
+    });
+    const read = () => {
+      void query.data;
+    };
+    const dispose = autorun(() => {
+      read();
+      if (scenario === 'abort during startup') controller.abort();
+    });
+    try {
+      if (scenario === 'destroy') query.destroy();
+      if (scenario === 'remount within lazyDelay') {
+        dispose();
+        const unmount = autorun(read);
+        unmount();
+        vi.advanceTimersByTime(100);
+      }
+      expect(query.queryObserver.hasListeners()).toBe(false);
+      expect(getObserverTree(enabled).observers ?? []).toHaveLength(0);
+    } finally {
+      dispose();
+      query.destroy();
+      queryClient.clear();
+      vi.useRealTimers();
+    }
+  });
+
+  it('cleans up when a mount callback throws after attaching a lazy observer', () => {
+    const queryClient = new QueryClient();
+    const enabled = observable.box(false);
+    const query = new Query({
+      queryClient,
+      queryKey: ['lazy-mount-error'],
+      lazy: true,
+      options: () => ({ enabled: enabled.get() }),
+    });
+    const error = new Error('mount failed');
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type === 'observerAdded') throw error;
+    });
+    const onError = vi.fn();
+    const dispose = autorun(() => void query.data, { onError });
+    try {
+      expect(onError.mock.calls[0]?.[0]).toBe(error);
+      expect(query.queryObserver.hasListeners()).toBe(false);
+      expect(getObserverTree(enabled).observers ?? []).toHaveLength(0);
+    } finally {
+      unsubscribe();
+      dispose();
+      query.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it('does not rerun a cached data derivation when lazy options read another result property', () => {
+    const queryClient = new QueryClient();
+    const queryKey = ['computed-lazy-cached-options'];
+    const cached = ['o1'];
+    queryClient.setQueryData(queryKey, cached);
+    const query = new QueryMock(
+      {
+        queryKey,
+        queryFn: () => ['o2'],
+        lazy: true,
+        staleTime: Infinity,
+        options: (q) => {
+          void q.isSuccess;
+          return { enabled: false };
+        },
+      },
+      queryClient,
+    );
+    let runs = 0;
+    const ids = computed(() => {
+      runs++;
+      return query.data?.map((id) => id.toUpperCase());
+    });
+    const effect = vi.fn();
+    const dispose = reaction(() => ids.get(), effect);
+    try {
+      expect(runs).toBe(1);
+      expect(effect).not.toHaveBeenCalled();
+      expect(query.data).toBe(cached);
+      expect(query.spies.queryFn).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+      query.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it.each([
+    { infinite: false, userId: 2 },
+    { infinite: false, userId: null },
+    { infinite: true, userId: 2 },
+    { infinite: true, userId: null },
+  ])('uses the current lazy dependency on remount (infinite: $infinite, user: $userId)', async ({
+    infinite,
+    userId,
+  }) => {
+    const queryClient = new QueryClient();
+    const userKey = ['current-user'];
+    queryClient.setQueryData(userKey, 1);
+    const user = new Query<number | null>({
+      queryClient,
+      queryKey: userKey,
+      queryFn: () => 1,
+      lazy: true,
+      staleTime: Infinity,
+    });
+    const requests: QueryKey[] = [];
+    const config = {
+      queryClient,
+      lazy: true,
+      options: () => ({
+        queryKey: ['posts', user.data],
+        enabled: user.data != null,
+      }),
+      queryFn: ({ queryKey }: { queryKey: QueryKey }) => {
+        requests.push(queryKey);
+        return ['post'];
+      },
+    };
+    const posts = infinite
+      ? new InfiniteQuery({
+          ...config,
+          initialPageParam: 0,
+          getNextPageParam: () => undefined,
+        })
+      : new Query(config);
+
+    let dispose: VoidFunction | undefined;
+    try {
+      // Once `when` resolves, both queries are unobserved.
+      await when(() => posts.isSuccess, { timeout: 1000 });
+      expect(requests).toEqual([['posts', 1]]);
+      requests.length = 0;
+      queryClient.setQueryData<number | null>(userKey, userId);
+
+      const snapshots: unknown[] = [];
+      dispose = autorun(() => {
+        snapshots.push(posts.data);
+      });
+      expect(requests).toEqual(userId === null ? [] : [['posts', userId]]);
+      expect(snapshots).toEqual([undefined]);
+
+      queryClient.setQueryData(userKey, 3);
+      expect(requests.at(-1)).toEqual(['posts', 3]);
+    } finally {
+      dispose?.();
+      posts.destroy();
+      user.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it('starts a lazy query whose options read a result property', async () => {
+    const query = new QueryMock({
+      queryKey: ['computed-lazy-options'],
+      queryFn: () => 1,
+      lazy: true,
+      options: (q) => ({ enabled: !q.isSuccess }),
+    });
+    const dispose = reaction(
+      () => query.isSuccess,
+      () => {},
+    );
+    try {
+      await when(() => query.isSuccess, { timeout: 1000 });
+
+      expect(query.spies.queryFn).toHaveBeenCalledTimes(1);
+    } finally {
+      dispose();
+      query.destroy();
+    }
+  });
+
+  it('reruns a derivation over a cached lazy query only when "data" changes', async () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity } },
+    });
+    let version = 1;
+    queryClient.setQueryData(['computed-lazy-cached'], {
+      ids: ['o1'],
+      version,
+    });
+    const query = new QueryMock(
+      {
+        queryKey: ['computed-lazy-cached'],
+        queryFn: () => ({ ids: ['o1'], version }),
+        lazy: true,
+      },
+      queryClient,
+    );
+    let runs = 0;
+    const ids = computed(() => {
+      runs++;
+      return query.data?.ids.map((id) => id.toUpperCase());
+    });
+    const dispose = reaction(
+      () => ids.get(),
+      () => {},
+    );
+    try {
+      const runsBefore = runs;
+
+      await query.refetch();
+      expect(runs).toBe(runsBefore);
+
+      version = 2;
+      await query.refetch();
+      expect(runs).toBe(runsBefore + 1);
+    } finally {
+      dispose();
+      query.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it('reads fresh "data" in a derivation when "_result" is not observable', async () => {
+    let version = 1;
+    const query = new QueryMock({
+      queryKey: ['computed-unobservable-result'],
+      queryFn: () => version,
+      resultObservable: false,
+    });
+    const tick = observable.box(0);
+    const seen: unknown[] = [];
+    const dispose = reaction(
+      () => [tick.get(), query.data],
+      ([, data]) => seen.push(data),
+    );
+    try {
+      await query.refetch();
+      version = 2;
+      await query.refetch();
+      runInAction(() => tick.set(1));
+
+      expect(seen.at(-1)).toBe(2);
+    } finally {
+      dispose();
+      query.destroy();
+    }
   });
 });

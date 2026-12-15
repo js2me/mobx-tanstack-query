@@ -7,7 +7,15 @@ import {
   type SetDataOptions,
   type Updater,
 } from '@tanstack/query-core';
-import { reaction, runInAction, when } from 'mobx';
+import {
+  _isComputingDerivation,
+  computed,
+  type IComputedValue,
+  Reaction,
+  reaction,
+  runInAction,
+  when,
+} from 'mobx';
 import * as annotation from 'yummies/mobx';
 import {
   applyObservable,
@@ -19,6 +27,29 @@ import { enableHolder } from './constants.js';
 import type { QueryFeatures } from './query.types.js';
 import type { AnyQueryClient, QueryClientHooks } from './query-client.types.js';
 import { Destroyable } from './utils/destroyable.js';
+
+// A new MobX reaction is queued until the current batch finishes. Observe the
+// initial options synchronously so dependent lazy queries start before subscribe
+// and stay active until the options reaction takes over.
+function trackInitialOptions<T extends object>(read: () => T) {
+  let value: T | undefined;
+  let error: unknown;
+  const tracker = new Reaction(
+    'Query.initialOptions',
+    () => {},
+    (cause) => {
+      error = cause;
+    },
+  );
+  tracker.track(() => {
+    value = read();
+  });
+  if (!value) {
+    tracker.dispose();
+    throw error;
+  }
+  return { value, tracker };
+}
 
 type BaseObservedQuery = {
   state: {
@@ -162,6 +193,14 @@ export abstract class BaseQuery<
     this.cumulativeQueryKeyHashesSet = new Set();
   }
 
+  // Checking for disposal must not allocate a deferred lifecycle controller.
+  get #isAborted() {
+    return (
+      Object.hasOwn(this, 'abortController') &&
+      this.abortController.signal.aborted
+    );
+  }
+
   protected finalizeInitialization(params: {
     originalQueryProperties: readonly string[];
     getAllDynamicOptions?: () => Partial<TOptions>;
@@ -188,68 +227,111 @@ export abstract class BaseQuery<
     this.refetch = this.refetch.bind(this);
     this.start = this.start.bind(this);
 
+    // Starting a lazy query can read other fields of the same query via options.
+    // Keep those reads direct, while other lazy queries still start when needed.
+    let evaluating = false;
     params.originalQueryProperties.forEach((property) => {
       if (params.preserveExistingProperties && this[property as keyof this]) {
         return;
       }
+      const key = property as keyof TResult;
+      let derived: IComputedValue<TResult[keyof TResult]> | undefined;
       Object.defineProperty(this, property, {
-        get: () => this.result[property as keyof TResult],
+        get: () => {
+          // Untracked reads must not observe `_result` and start a lazy query.
+          // Also bypass the computed for non-observable or destroyed results,
+          // and for reentrant reads during lazy startup.
+          if (
+            !resultAnnotation ||
+            !_isComputingDerivation() ||
+            evaluating ||
+            this.#isAborted
+          ) {
+            return this.result[key];
+          }
+          derived ??= computed(() => {
+            evaluating = true;
+            try {
+              return this.result[key];
+            } finally {
+              evaluating = false;
+            }
+          });
+          return derived.get();
+        },
       });
     });
 
     applyObservable(this, annotations);
 
+    const getOptions = params.getAllDynamicOptions;
+    const watchOptions = (
+      read: () => Partial<TOptions>,
+      signal?: AbortSignal,
+    ) =>
+      reaction(read, (options) => this.update(options as TUpdateOptions), {
+        delay: this.features.dynamicOptionsUpdateDelay,
+        signal,
+        fireImmediately: true,
+        equals: this.features.dynamicOptionsComparer,
+      });
+
     if (this.features.lazy) {
-      const cleanup = lazyObserve({
+      lazyObserve({
         context: this,
         property: '_result',
         endDelay: this.features.lazyDelay,
         onStart: () => {
-          if (!this._observerSubscription) {
-            if (params.getAllDynamicOptions) {
-              this.update(params.getAllDynamicOptions() as TUpdateOptions);
-            }
-            this._observerSubscription = this.queryObserver.subscribe(
-              this.updateResult,
-            );
-            if (params.getAllDynamicOptions) {
-              return reaction(
-                params.getAllDynamicOptions,
-                (options) => this.update(options as TUpdateOptions),
-                {
-                  delay: this.features.dynamicOptionsUpdateDelay,
-                  signal: params.abortSignal,
-                  fireImmediately: true,
-                  equals: this.features.dynamicOptionsComparer,
-                },
-              );
-            }
+          if (
+            this._observerSubscription ||
+            this.#isAborted ||
+            params.abortSignal?.aborted
+          ) {
+            return;
           }
-        },
-        onEnd: (disposeFn, cleanup) => {
-          if (this._observerSubscription) {
-            disposeFn?.();
-            this._observerSubscription();
-            this._observerSubscription = undefined;
-            params.abortSignal?.removeEventListener('abort', cleanup);
-          }
-        },
-      });
 
-      params.abortSignal?.addEventListener('abort', cleanup);
+          let initial = getOptions && trackInitialOptions(getOptions);
+          let stopObserver: VoidFunction | undefined;
+          let stopOptions: VoidFunction | undefined;
+          let stopped = false;
+          const stop = () => {
+            if (stopped) return;
+            stopped = true;
+            this._observerSubscription = undefined;
+            initial?.tracker.dispose();
+            stopOptions?.();
+            stopObserver?.();
+          };
+          try {
+            if (initial) this.update(initial.value as TUpdateOptions);
+            if (this.#isAborted) return stop();
+
+            // Both subscriptions can run user code before returning their
+            // disposers. The query lifecycle owns them, including on abort.
+            this._observerSubscription = stop;
+            stopObserver = this.queryObserver.subscribe(this.updateResult);
+            if (stopped) return stopObserver();
+            if (getOptions) {
+              stopOptions = watchOptions(() => {
+                initial?.tracker.dispose();
+                initial = undefined;
+                return getOptions();
+              });
+              if (stopped) stopOptions();
+            }
+          } catch (error) {
+            // TanStack attaches the listener before running mount callbacks.
+            const partiallySubscribed =
+              this._observerSubscription === stop && !stopObserver;
+            stop();
+            if (partiallySubscribed) this.queryObserver.destroy();
+            throw error;
+          }
+        },
+        onEnd: () => this._observerSubscription?.(),
+      });
     } else {
-      if (params.getAllDynamicOptions) {
-        reaction(
-          params.getAllDynamicOptions,
-          (options) => this.update(options as TUpdateOptions),
-          {
-            delay: this.features.dynamicOptionsUpdateDelay,
-            signal: params.abortSignal,
-            fireImmediately: true,
-            equals: this.features.dynamicOptionsComparer,
-          },
-        );
-      }
+      if (getOptions) watchOptions(getOptions, params.abortSignal);
       this._observerSubscription = this.queryObserver.subscribe(
         this.updateResult,
       );
