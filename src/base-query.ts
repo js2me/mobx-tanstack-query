@@ -2,6 +2,7 @@ import {
   type CancelOptions,
   type FetchStatus,
   hashKey,
+  type QueryStatus,
   type RefetchOptions,
   type ResetOptions,
   type SetDataOptions,
@@ -23,6 +24,8 @@ import { QueryPromise } from './utils/query-promise.js';
 
 type BaseObservedQuery = {
   state: {
+    status: QueryStatus;
+    data: unknown;
     dataUpdateCount: number;
     errorUpdateCount: number;
     error: any;
@@ -443,7 +446,11 @@ export abstract class BaseQuery<
     };
     // Convert before settling so the promise exposes the same object as query.data.
     const view = deep ? annotation.observable(snapshot) : snapshot;
-    current = current.update(view);
+    const state = result.isError
+      ? this.queryObserver.getCurrentQuery().state
+      : undefined;
+    const failedRefetch = state?.status === 'error' && state.data !== undefined;
+    current = current.update(view, failedRefetch);
     this.queryPromise = current;
     return view;
   }

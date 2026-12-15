@@ -225,15 +225,33 @@ describe('Query promise', () => {
     query.destroy();
   });
 
-  it('resolves when select returns undefined', async () => {
+  it('keeps selected undefined on a failed refetch until the cache resets', async () => {
+    let failing = false;
     const query = new QueryMock({
       queryKey: ['promise-undefined'],
-      queryFn: () => ({ names: [] as string[] }),
+      retry: false,
+      queryFn: () => {
+        if (failing) throw new Error('fetch failed');
+        return { names: [] as string[] };
+      },
       select: (user) => user.names.at(0),
     });
 
-    await expect(query.promise).resolves.toBeUndefined();
+    const initial = query.promise;
+    await expect(initial).resolves.toBeUndefined();
     expect(query.isSuccess).toBe(true);
+
+    failing = true;
+    await query.refetch();
+    expect(query.isError).toBe(true);
+    expect(query.promise).toBe(initial);
+
+    const reset = query.reset();
+    const pending = query.promise;
+    expect(pending).not.toBe(initial);
+    expect(pending).toMatchObject({ status: 'pending' });
+    await reset;
+    await expect(pending).rejects.toThrow('fetch failed');
 
     query.destroy();
   });
