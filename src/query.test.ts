@@ -39,6 +39,7 @@ import {
 import { sleep } from 'yummies/async';
 import * as annotation from 'yummies/mobx';
 import type { Maybe } from 'yummies/types';
+import { InfiniteQuery } from './inifinite-query.js';
 import { createQuery } from './preset/index.js';
 import { Query } from './query.js';
 import type {
@@ -6432,6 +6433,28 @@ describe('result properties as computeds', () => {
     }
   });
 
+  it('does not create a lifecycle controller when observing result fields', () => {
+    const queryClient = new QueryClient();
+    const query = new Query({
+      queryClient,
+      queryKey: ['computed-controller'],
+      enabled: false,
+    });
+    const link = vi.spyOn(LinkedAbortController.prototype, 'link');
+    const dispose = autorun(() => {
+      void query.data;
+      void query.isFetching;
+    });
+    try {
+      expect(link).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+      link.mockRestore();
+      query.destroy();
+      queryClient.clear();
+    }
+  });
+
   it('reads the cache in a derivation after destroy', async () => {
     const queryClient = new QueryClient();
     const query = new QueryMock(
@@ -6515,6 +6538,71 @@ describe('result properties as computeds', () => {
     } finally {
       dispose();
       query.destroy();
+      queryClient.clear();
+    }
+  });
+
+  it.each([
+    { infinite: false, userId: 2 },
+    { infinite: false, userId: null },
+    { infinite: true, userId: 2 },
+    { infinite: true, userId: null },
+  ])('uses the current lazy dependency on remount (infinite: $infinite, user: $userId)', async ({
+    infinite,
+    userId,
+  }) => {
+    const queryClient = new QueryClient();
+    const userKey = ['current-user'];
+    queryClient.setQueryData(userKey, 1);
+    const user = new Query<number | null>({
+      queryClient,
+      queryKey: userKey,
+      queryFn: () => 1,
+      lazy: true,
+      staleTime: Infinity,
+    });
+    const requests: QueryKey[] = [];
+    const config = {
+      queryClient,
+      lazy: true,
+      options: () => ({
+        queryKey: ['posts', user.data],
+        enabled: user.data != null,
+      }),
+      queryFn: ({ queryKey }: { queryKey: QueryKey }) => {
+        requests.push(queryKey);
+        return ['post'];
+      },
+    };
+    const posts = infinite
+      ? new InfiniteQuery({
+          ...config,
+          initialPageParam: 0,
+          getNextPageParam: () => undefined,
+        })
+      : new Query(config);
+
+    let dispose: VoidFunction | undefined;
+    try {
+      // Once `when` resolves, both queries are unobserved.
+      await when(() => posts.isSuccess, { timeout: 1000 });
+      expect(requests).toEqual([['posts', 1]]);
+      requests.length = 0;
+      queryClient.setQueryData<number | null>(userKey, userId);
+
+      const snapshots: unknown[] = [];
+      dispose = autorun(() => {
+        snapshots.push(posts.data);
+      });
+      expect(requests).toEqual(userId === null ? [] : [['posts', userId]]);
+      expect(snapshots).toEqual([undefined]);
+
+      queryClient.setQueryData(userKey, 3);
+      expect(requests.at(-1)).toEqual(['posts', 3]);
+    } finally {
+      dispose?.();
+      posts.destroy();
+      user.destroy();
       queryClient.clear();
     }
   });

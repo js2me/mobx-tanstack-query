@@ -13,7 +13,6 @@ import {
   type IComputedValue,
   reaction,
   runInAction,
-  untracked,
   when,
 } from 'mobx';
 import * as annotation from 'yummies/mobx';
@@ -196,13 +195,15 @@ export abstract class BaseQuery<
     this.refetch = this.refetch.bind(this);
     this.start = this.start.bind(this);
 
+    // Starting a lazy query can read other fields of the same query via options.
+    // Keep those reads direct, while other lazy queries still start when needed.
+    let evaluating = false;
     params.originalQueryProperties.forEach((property) => {
       if (params.preserveExistingProperties && this[property as keyof this]) {
         return;
       }
       const key = property as keyof TResult;
       let derived: IComputedValue<TResult[keyof TResult]> | undefined;
-      let evaluating = false;
       Object.defineProperty(this, property, {
         get: () => {
           // Untracked reads must not observe `_result` and start a lazy query.
@@ -211,8 +212,10 @@ export abstract class BaseQuery<
           if (
             !resultAnnotation ||
             !_isComputingDerivation() ||
-            this.abortController.signal.aborted ||
-            evaluating
+            evaluating ||
+            // Reading a result must not allocate a deferred lifecycle controller.
+            (Object.hasOwn(this, 'abortController') &&
+              this.abortController.signal.aborted)
           ) {
             return this.result[key];
           }
@@ -239,11 +242,7 @@ export abstract class BaseQuery<
         onStart: () => {
           if (!this._observerSubscription) {
             if (params.getAllDynamicOptions) {
-              // The options reaction below owns these dependencies, not the result field
-              // whose first read triggered this subscription.
-              this.update(
-                untracked(params.getAllDynamicOptions) as TUpdateOptions,
-              );
+              this.update(params.getAllDynamicOptions() as TUpdateOptions);
             }
             this._observerSubscription = this.queryObserver.subscribe(
               this.updateResult,
