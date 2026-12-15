@@ -140,8 +140,12 @@ export abstract class BaseQuery<
    * reference and only adds a deep compare (#7). Every other `resultObservable` keeps the reference.
    */
   protected get defaultStructuralSharing() {
+    return !this.isDeepResult;
+  }
+
+  private get isDeepResult() {
     const { resultObservable } = this.features;
-    return resultObservable !== 'deep' && resultObservable !== true;
+    return resultObservable === 'deep' || resultObservable === true;
   }
 
   protected initializeBaseState(
@@ -428,26 +432,27 @@ export abstract class BaseQuery<
     return this.result.promise;
   }
 
-  private withPromise(result: TResult) {
-    const current = (this.queryPromise ?? new QueryPromise<TData>()).update(
-      result,
-    );
-    this.queryPromise = current;
-
+  private withPromise(result: TResult, deep = false) {
     // Keep the observer's own result intact and each snapshot bound to its promise.
-    return {
+    let current = this.queryPromise ?? new QueryPromise<TData>();
+    const snapshot = {
       ...result,
       get promise() {
         return current.promise;
       },
     };
+    // Convert before settling so the promise exposes the same object as query.data.
+    const view = deep ? annotation.observable(snapshot) : snapshot;
+    current = current.update(view);
+    this.queryPromise = current;
+    return view;
   }
 
   protected updateResult(result: TResult) {
     if (this.features.transformError && result.error) {
       result = { ...result, error: this.features.transformError(result.error) };
     }
-    this._result = this.withPromise(result);
+    this._result = this.withPromise(result, this.isDeepResult);
     const currentQuery = this.queryObserver.getCurrentQuery();
     const queryState = currentQuery.state;
 

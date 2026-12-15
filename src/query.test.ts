@@ -205,6 +205,26 @@ describe('Query promise', () => {
     query.destroy();
   });
 
+  it.each([
+    'deep',
+    true,
+  ] as const)('resolves to the observable data with resultObservable: %s', async (resultObservable) => {
+    const query = new QueryMock({
+      queryKey: ['promise-deep'],
+      queryFn: () => ({ id: 1 }),
+      resultObservable,
+    });
+
+    const pending = query.promise;
+    expect(await pending).toBe(query.data);
+    expect(isObservable(query.data)).toBe(true);
+
+    query.setData({ id: 2 });
+    await expect(query.result.promise).resolves.toBe(query.data);
+
+    query.destroy();
+  });
+
   it('resolves when select returns undefined', async () => {
     const query = new QueryMock({
       queryKey: ['promise-undefined'],
