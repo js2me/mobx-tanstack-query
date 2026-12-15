@@ -6575,11 +6575,15 @@ describe('result properties as computeds', () => {
 
   it.each([
     'destroy',
+    'destroy in options reaction',
+    'abort in options reaction',
     'abort during startup',
+    'already aborted signal',
     'remount within lazyDelay',
   ])('releases lazy option dependencies on %s', (scenario) => {
     vi.useFakeTimers();
     const controller = new AbortController();
+    if (scenario === 'already aborted signal') controller.abort();
     const queryClient = new QueryClient();
     const enabled = observable.box(false);
     const query = new Query({
@@ -6588,7 +6592,14 @@ describe('result properties as computeds', () => {
       queryFn: () => 1,
       lazy: true,
       lazyDelay: scenario === 'remount within lazyDelay' ? 100 : undefined,
-      options: () => ({ enabled: enabled.get() }),
+      options: (q) => {
+        const value = enabled.get();
+        if (q.queryObserver?.hasListeners()) {
+          if (scenario === 'destroy in options reaction') q.destroy();
+          if (scenario === 'abort in options reaction') controller.abort();
+        }
+        return { enabled: value };
+      },
       abortSignal: controller.signal,
     });
     const read = () => {
@@ -6613,6 +6624,33 @@ describe('result properties as computeds', () => {
       query.destroy();
       queryClient.clear();
       vi.useRealTimers();
+    }
+  });
+
+  it('cleans up when a mount callback throws after attaching a lazy observer', () => {
+    const queryClient = new QueryClient();
+    const enabled = observable.box(false);
+    const query = new Query({
+      queryClient,
+      queryKey: ['lazy-mount-error'],
+      lazy: true,
+      options: () => ({ enabled: enabled.get() }),
+    });
+    const error = new Error('mount failed');
+    const unsubscribe = queryClient.getQueryCache().subscribe((event) => {
+      if (event.type === 'observerAdded') throw error;
+    });
+    const onError = vi.fn();
+    const dispose = autorun(() => void query.data, { onError });
+    try {
+      expect(onError.mock.calls[0]?.[0]).toBe(error);
+      expect(query.queryObserver.hasListeners()).toBe(false);
+      expect(getObserverTree(enabled).observers ?? []).toHaveLength(0);
+    } finally {
+      unsubscribe();
+      dispose();
+      query.destroy();
+      queryClient.clear();
     }
   });
 
