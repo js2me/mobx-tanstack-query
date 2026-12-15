@@ -435,7 +435,7 @@ export abstract class BaseQuery<
     return this.result.promise;
   }
 
-  private withPromise(result: TResult, deep = false) {
+  private withPromise(result: TResult, observed = false) {
     // Keep the observer's own result intact and each snapshot bound to its promise.
     let current = this.queryPromise ?? new QueryPromise<TData>();
     const snapshot = {
@@ -444,26 +444,36 @@ export abstract class BaseQuery<
         return current.promise;
       },
     };
+    if (observed && this.features.transformError && result.error) {
+      snapshot.error = this.features.transformError(result.error);
+    }
     // Convert before settling so the promise exposes the same object as query.data.
-    const view = deep ? annotation.observable(snapshot) : snapshot;
+    const view =
+      observed && this.isDeepResult
+        ? annotation.observable(snapshot)
+        : snapshot;
+
+    // Only a fetch error can leave usable cached data behind. A selector can
+    // throw a different error while reading that same cache entry.
     const state = result.isError
       ? this.queryObserver.getCurrentQuery().state
       : undefined;
-    const failedRefetch = state?.status === 'error' && state.data !== undefined;
+    const failedRefetch =
+      state?.status === 'error' &&
+      state.data !== undefined &&
+      Object.is(state.error, result.error);
     current = current.update(view, failedRefetch);
     this.queryPromise = current;
     return view;
   }
 
   protected updateResult(result: TResult) {
-    if (this.features.transformError && result.error) {
-      result = { ...result, error: this.features.transformError(result.error) };
-    }
-    this._result = this.withPromise(result, this.isDeepResult);
+    this._result = this.withPromise(result, true);
+    const { error } = this._result;
     const currentQuery = this.queryObserver.getCurrentQuery();
     const queryState = currentQuery.state;
 
-    if (result.isSuccess && !result.error && result.fetchStatus === 'idle') {
+    if (result.isSuccess && !error && result.fetchStatus === 'idle') {
       if (this.suppressNextDoneNotification) {
         this.suppressNextDoneNotification = false;
         return;
@@ -483,7 +493,7 @@ export abstract class BaseQuery<
           this.isNotifyingDone = false;
         }
       }
-    } else if (result.error) {
+    } else if (error) {
       const lastErrorCount = this.errorNotifiedCounts.get(currentQuery);
       if (
         !this.isNotifyingError &&
@@ -493,7 +503,7 @@ export abstract class BaseQuery<
         this.isNotifyingError = true;
         try {
           this.errorListeners.forEach((fn) => {
-            fn(result.error!, void 0);
+            fn(error, void 0);
           });
         } finally {
           this.isNotifyingError = false;

@@ -256,6 +256,39 @@ describe('Query promise', () => {
     query.destroy();
   });
 
+  it('distinguishes selected undefined from a selector error after a failed refetch', async () => {
+    const queryClient = new QueryClient();
+    const options = {
+      queryClient,
+      queryKey: ['promise-cached-error'],
+      enabled: false,
+      retry: false,
+      queryFn: async (): Promise<string[]> => {
+        throw new Error('refetch failed');
+      },
+    };
+    queryClient.setQueryData(options.queryKey, ['cached']);
+    const query = new Query({ ...options, select: (names) => names.at(0) });
+    await query.refetch();
+    await expect(query.promise).resolves.toBe('cached');
+
+    query.update({ select: (names) => names.at(1) });
+    await expect(query.promise).resolves.toBeUndefined();
+
+    const second = new Query({ ...options, select: (names) => names.at(1) });
+    await expect(second.promise).resolves.toBeUndefined();
+
+    second.update({
+      select: () => {
+        throw new Error('selector failed');
+      },
+    });
+    await expect(second.promise).rejects.toThrow('selector failed');
+
+    second.destroy();
+    query.destroy();
+  });
+
   it('makes prefetched data available to React.use synchronously', async () => {
     const queryClient = new QueryClient();
     const options = {

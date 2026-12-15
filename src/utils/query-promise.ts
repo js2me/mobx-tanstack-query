@@ -48,15 +48,13 @@ export class QueryPromise<T> {
     { data, error, isSuccess, isError }: Result<T>,
     failedRefetch: boolean,
   ): QueryPromise<T> {
-    const hasData = isSuccess || data !== undefined;
+    // A selector can return undefined even when the cache still holds data.
+    const hasData = isSuccess || data !== undefined || failedRefetch;
     const previous = this.outcome;
     if (previous === 'cancelled') {
       if (!hasData && !isError) return this;
     } else if (previous?.status === 'fulfilled') {
-      // A selector can return undefined even when the cache still holds data.
-      if ((hasData || failedRefetch) && Object.is(data, previous.value)) {
-        return this;
-      }
+      if (hasData && Object.is(data, previous.value)) return this;
     } else if (previous?.status === 'rejected') {
       if (!hasData && isError && previous.reason === error) return this;
     }
